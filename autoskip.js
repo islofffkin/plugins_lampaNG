@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.2.0';
+    var VERSION = '1.2.1';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
@@ -479,15 +479,15 @@
         style.id = 'autoskip-css';
         style.textContent = [
             '.autoskip-btn{position:absolute;right:1.5em;bottom:1.5em;z-index:20;display:flex;align-items:center;padding:.85em 1.35em;border-radius:2em;',
-            'background:rgba(255,255,255,.88);color:#111;font-size:1.4em;line-height:1.2;box-shadow:0 6px 24px rgba(0,0,0,.35);',
-            'transition:bottom .3s,opacity .2s,transform .2s,background .2s;cursor:pointer}',
-            '.autoskip-btn.focus,.autoskip-btn:hover{background:#fff;box-shadow:0 0 0 .12em rgba(255,255,255,.9),0 6px 24px rgba(0,0,0,.45)}',
+            'background:rgba(28,28,28,.72);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);color:#fff;font-size:1.4em;line-height:1.2;',
+            'box-shadow:0 4px 18px rgba(0,0,0,.35);transition:bottom .3s,opacity .2s,transform .2s,background .2s,box-shadow .2s;cursor:pointer}',
+            '.autoskip-btn.focus,.autoskip-btn:hover{background:rgba(48,48,48,.9);box-shadow:0 0 0 .1em rgba(255,255,255,.85),0 4px 18px rgba(0,0,0,.4)}',
             '.autoskip-btn.autoskip-hide{display:none}',
             '.autoskip-btn__hint{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:2em;height:2em;margin-left:.75em}',
             '.autoskip-btn__ring{position:absolute;left:0;top:0;width:100%;height:100%;transform:rotate(-90deg);overflow:visible;pointer-events:none}',
             '.autoskip-btn__ring circle{fill:none;stroke-width:3;stroke-linecap:round}',
-            '.autoskip-btn__ring-bg{stroke:rgba(0,0,0,.16)}',
-            '.autoskip-btn__ring-line{stroke:#111;stroke-dasharray:97.39;transition:stroke-dashoffset .25s linear}',
+            '.autoskip-btn__ring-bg{stroke:rgba(255,255,255,.25)}',
+            '.autoskip-btn__ring-line{stroke:#fff;stroke-dasharray:97.39;transition:stroke-dashoffset .25s linear}',
             '.autoskip-btn__hint-text{font-size:.62em;font-weight:700;letter-spacing:.02em}',
             '.autoskip-band{position:absolute;top:0;height:100%;border-radius:5em;background:rgba(150,90,255,.55)}',
             '.player--panel-visible .autoskip-btn{bottom:12em}'

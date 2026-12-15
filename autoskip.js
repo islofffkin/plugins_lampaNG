@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.1.0';
+    var VERSION = '1.2.0';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
@@ -479,11 +479,16 @@
         style.id = 'autoskip-css';
         style.textContent = [
             '.autoskip-btn{position:absolute;right:1.5em;bottom:1.5em;z-index:20;display:flex;align-items:center;padding:.85em 1.35em;border-radius:2em;',
-            'background:rgba(255,255,255,.1);color:#fff;font-size:1.4em;line-height:1.2;transition:bottom .3s,opacity .2s,transform .2s;cursor:pointer}',
+            'background:rgba(255,255,255,.88);color:#111;font-size:1.4em;line-height:1.2;box-shadow:0 6px 24px rgba(0,0,0,.35);',
+            'transition:bottom .3s,opacity .2s,transform .2s,background .2s;cursor:pointer}',
+            '.autoskip-btn.focus,.autoskip-btn:hover{background:#fff;box-shadow:0 0 0 .12em rgba(255,255,255,.9),0 6px 24px rgba(0,0,0,.45)}',
             '.autoskip-btn.autoskip-hide{display:none}',
-            '.autoskip-btn__hint{margin-left:.8em;padding:.1em .5em;border:1px solid rgba(255,255,255,.35);border-radius:.4em;font-size:.7em;opacity:.75;letter-spacing:.05em}',
-            '.autoskip-btn__progress{position:absolute;left:1.2em;right:1.2em;bottom:-.5em;height:.25em;border-radius:1em;overflow:hidden;background:rgba(255,255,255,.15);pointer-events:none}',
-            '.autoskip-btn__line{height:100%;background:#fff;transform:scaleX(1);transform-origin:left center;transition:transform .25s linear}',
+            '.autoskip-btn__hint{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:2em;height:2em;margin-left:.75em}',
+            '.autoskip-btn__ring{position:absolute;left:0;top:0;width:100%;height:100%;transform:rotate(-90deg);overflow:visible;pointer-events:none}',
+            '.autoskip-btn__ring circle{fill:none;stroke-width:3;stroke-linecap:round}',
+            '.autoskip-btn__ring-bg{stroke:rgba(0,0,0,.16)}',
+            '.autoskip-btn__ring-line{stroke:#111;stroke-dasharray:97.39;transition:stroke-dashoffset .25s linear}',
+            '.autoskip-btn__hint-text{font-size:.62em;font-weight:700;letter-spacing:.02em}',
             '.autoskip-band{position:absolute;top:0;height:100%;border-radius:5em;background:rgba(150,90,255,.55)}',
             '.player--panel-visible .autoskip-btn{bottom:12em}'
         ].join('');
@@ -499,18 +504,34 @@
         var el = document.createElement('div');
 
         el.className = 'autoskip-btn selector autoskip-hide';
-        el.innerHTML = '<span class="autoskip-btn__text"></span><span class="autoskip-btn__hint"></span>' +
-            '<span class="autoskip-btn__progress"><span class="autoskip-btn__line"></span></span>';
+        el.innerHTML = '<span class="autoskip-btn__text"></span>' +
+            '<span class="autoskip-btn__hint">' +
+                '<svg class="autoskip-btn__ring" viewBox="0 0 36 36">' +
+                    '<circle class="autoskip-btn__ring-bg" cx="18" cy="18" r="15.5"></circle>' +
+                    '<circle class="autoskip-btn__ring-line" cx="18" cy="18" r="15.5"></circle>' +
+                '</svg>' +
+                '<span class="autoskip-btn__hint-text"></span>' +
+            '</span>';
 
         // OK с пульта и клик мышью Lampa сама приводит к hover:enter
         el.addEventListener('hover:enter', function () { ui.press(); });
 
         ui.el = el;
         ui.text = el.querySelector('.autoskip-btn__text');
-        ui.hint = el.querySelector('.autoskip-btn__hint');
-        ui.line = el.querySelector('.autoskip-btn__line');
+        ui.hint = el.querySelector('.autoskip-btn__hint-text');
+        ui.ring = el.querySelector('.autoskip-btn__ring-line');
 
         return el;
+    }
+
+    var RING_LENGTH = 2 * Math.PI * 15.5; // длина окружности кольца, viewBox 36×36
+
+    // ratio: 1 — полное кольцо, 0 — пустое
+    function setRing(ratio) {
+        if (!ui.ring) return;
+
+        ratio = Math.max(0, Math.min(1, ratio));
+        ui.ring.style.strokeDashoffset = (RING_LENGTH * (1 - ratio)).toFixed(2);
     }
 
     function mountButton() {
@@ -539,7 +560,7 @@
         ui.text.textContent = opts.label;
         ui.hint.textContent = opts.seconds ? opts.seconds : 'OK';
         ui.el.classList.remove('autoskip-hide');
-        ui.line.style.transform = 'scaleX(1)';
+        setRing(1);
 
         if (controllerName() === 'player') window.Lampa.Controller.toggle('autoskip');
 
@@ -558,7 +579,7 @@
             }
 
             ui.hint.textContent = left;
-            ui.line.style.transform = 'scaleX(' + (left / opts.seconds) + ')';
+            setRing(left / opts.seconds);
         }, 1000);
     }
 
@@ -788,13 +809,13 @@
         // Пока кнопка на экране, фокус должен вернуться на неё после закрытия панели
         if (ui.mode && controllerName() === 'player') window.Lampa.Controller.toggle('autoskip');
 
-        // Полоса на кнопке убывает, как у штатной кнопки Lampa
+        // Кольцо вокруг OK убывает по мере приближения к концу сегмента
         if (ui.mode === 'skip' && !ui.timer) {
             var v = video();
             var end = seg.end == null ? (v && v.duration) || 0 : seg.end;
             var length = end - seg.start;
 
-            if (length > 0) ui.line.style.transform = 'scaleX(' + Math.max(0, Math.min(1, (end - current) / length)) + ')';
+            if (length > 0) setRing((end - current) / length);
         }
 
         if (ui.mode === 'return') return;

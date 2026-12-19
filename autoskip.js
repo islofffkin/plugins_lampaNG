@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.3.1';
+    var VERSION = '1.3.2';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
@@ -314,6 +314,18 @@
             fn.apply(console, args);
         }
         catch (e) { /* консоль недоступна */ }
+    }
+
+    function notify(text) {
+        try {
+            if (window.Lampa && window.Lampa.Noty && typeof window.Lampa.Noty.show === 'function') {
+                window.Lampa.Noty.show(text);
+                return true;
+            }
+        }
+        catch (e) { /* уведомления недоступны */ }
+
+        return false;
     }
 
     log('loaded v' + VERSION);
@@ -1067,7 +1079,10 @@
             component: 'autoskip',
             param: { name: 'autoskip_clear_cache', type: 'button' },
             field: { name: 'Сбросить кэш пропусков', description: 'Удалить сохранённые сегменты и запросить их заново' },
-            onChange: function () { clearCache(); }
+            onChange: function () {
+                clearCache();
+                notify('Кэш пропусков сброшен');
+            }
         });
     }
 

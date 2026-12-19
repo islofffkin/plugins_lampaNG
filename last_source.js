@@ -12,6 +12,7 @@
     window.__last_source_loaded = true;
 
     var ONLINE_COMPONENT = 'lampac';
+    var SETTINGS_COMPONENT = 'last_source';
 
     // ===== pure: routing (checked by last_source.test.cjs) =====
 
@@ -203,6 +204,53 @@
         });
     }
 
+    function settingEnabled(Lampa, name) {
+        try {
+            return !Lampa.Storage ||
+                typeof Lampa.Storage.field !== 'function' ||
+                Lampa.Storage.field(name) !== false;
+        } catch (e) {
+            return true;
+        }
+    }
+
+    function registerSettings(Lampa) {
+        var api = Lampa && Lampa.SettingsApi;
+
+        if (!api ||
+            typeof api.addComponent !== 'function' ||
+            typeof api.addParam !== 'function') return false;
+        if (Lampa.__lastSourceSettings) return true;
+
+        Lampa.__lastSourceSettings = true;
+
+        api.addComponent({
+            component: SETTINGS_COMPONENT,
+            name: 'Источник из истории',
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="m10 9 5 3-5 3z"/></svg>'
+        });
+
+        api.addParam({
+            component: SETTINGS_COMPONENT,
+            param: { name: 'last_source_enabled', type: 'trigger', default: true },
+            field: {
+                name: 'Плагин включён',
+                description: 'Выключает плагин целиком: «Продолжить» снова открывает карточку.'
+            }
+        });
+
+        api.addParam({
+            component: SETTINGS_COMPONENT,
+            param: { name: 'last_source_direct', type: 'trigger', default: true },
+            field: {
+                name: 'Сразу открывать источник',
+                description: 'Открывать онлайн-источник или торренты вместо карточки.'
+            }
+        });
+
+        return true;
+    }
+
     function install(Lampa, win) {
         var activity = Lampa && Lampa.Activity;
 
@@ -212,14 +260,22 @@
         var originalPush = activity.push;
 
         activity.push = function (object) {
-            if (isHistoryContinuePush(object)) {
+            if (isHistoryContinuePush(object) &&
+                settingEnabled(Lampa, 'last_source_enabled') &&
+                settingEnabled(Lampa, 'last_source_direct')) {
+                var route = null;
+
                 try {
-                    var route = buildRoute(object.card, Lampa, win);
-                    if (route && route.params) return originalPush.call(this, route.params);
+                    route = buildRoute(object.card, Lampa, win);
                 } catch (e) {
                     var log = win && win.console;
 
                     if (log && typeof log.warn === 'function') log.warn('[last_source]', e);
+                }
+
+                if (route && route.params) {
+                    originalPush.call(this, object);
+                    return originalPush.call(this, route.params);
                 }
             }
 
@@ -249,6 +305,7 @@
         window.__last_source_started = true;
 
         install(Lampa, window);
+        registerSettings(Lampa);
         console.log('[last_source] ready');
     }
 

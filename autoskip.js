@@ -7,13 +7,14 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.3.2';
+    var VERSION = '1.4.0';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
         min_length: 5,            // сегменты короче не предлагаем: это лого/бамперы
         introdb_submissions: 2,   // минимум отправок TheIntroDB для одиночного сегмента
-        introdb_confidence: 0.7,  // минимум confidence TheIntroDB для одиночного сегмента
+        introdb_confidence: 0.7,  // высокая confidence TheIntroDB
+        introdb_submissions_high: 5, // много отправок TheIntroDB — доверяем и при низкой confidence
         introhater_votes: 2,      // минимум голосов IntroHater для одиночного сегмента
         cache_days: 7,            // TTL записи с сегментами
         cache_miss_hours: 6,      // TTL пустой записи: «данных пока нет»
@@ -144,7 +145,8 @@
     }
 
     function trustedTheIntroDb(seg) {
-        return seg.submissions >= LIMITS.introdb_submissions && seg.confidence >= LIMITS.introdb_confidence;
+        return seg.submissions >= LIMITS.introdb_submissions &&
+            (seg.confidence >= LIMITS.introdb_confidence || seg.submissions >= LIMITS.introdb_submissions_high);
     }
 
     function trustedIntroHater(seg) {
@@ -191,7 +193,33 @@
         };
     }
 
-    // Согласие двух источников либо один подтверждённый. Иначе — ничего.
+    function bestTrustedTheIntroDb(list) {
+        return list.filter(trustedTheIntroDb).sort(function (x, y) {
+            return y.confidence - x.confidence || y.submissions - x.submissions;
+        })[0];
+    }
+
+    function bestTrustedIntroHater(list) {
+        return list.filter(trustedIntroHater).sort(function (x, y) {
+            return (y.verified ? 1 : 0) - (x.verified ? 1 : 0) || y.votes - x.votes;
+        })[0];
+    }
+
+    // При расхождении источников: verified IntroHater > высокая confidence TheIntroDB >
+    // голоса IntroHater > много отправок TheIntroDB.
+    function pickFallback(a, b) {
+        var hater = bestTrustedIntroHater(b);
+        var introdb = bestTrustedTheIntroDb(a);
+
+        if (hater && hater.verified) return single(hater, 'introhater');
+        if (introdb && introdb.confidence >= LIMITS.introdb_confidence) return single(introdb, 'theintrodb');
+        if (hater) return single(hater, 'introhater');
+        if (introdb) return single(introdb, 'theintrodb');
+
+        return null;
+    }
+
+    // Согласие двух источников; при расхождении — лучший подтверждённый. Иначе — ничего.
     function mergeSources(theintrodb, introhater) {
         var out = [];
 
@@ -202,7 +230,13 @@
             if (a.length && b.length) {
                 var pair = bestPair(a, b);
 
-                if (pair) out.push(combine(pair[0], pair[1]));
+                if (pair) {
+                    out.push(combine(pair[0], pair[1]));
+                    return;
+                }
+
+                var fallback = pickFallback(a, b);
+                if (fallback) out.push(fallback);
 
                 return;
             }
@@ -210,16 +244,13 @@
             var trusted;
 
             if (a.length) {
-                trusted = a.filter(trustedTheIntroDb).sort(function (x, y) { return y.confidence - x.confidence; })[0];
+                trusted = bestTrustedTheIntroDb(a);
                 if (trusted) out.push(single(trusted, 'theintrodb'));
                 return;
             }
 
             if (b.length) {
-                trusted = b.filter(trustedIntroHater).sort(function (x, y) {
-                    return (y.verified ? 1 : 0) - (x.verified ? 1 : 0) || y.votes - x.votes;
-                })[0];
-
+                trusted = bestTrustedIntroHater(b);
                 if (trusted) out.push(single(trusted, 'introhater'));
             }
         });
@@ -276,6 +307,136 @@
         return typeof key === 'string' && LEGACY_CACHE_RE.test(key);
     }
 
+    function toInt(value) {
+        var n = parseInt(value, 10);
+
+        return isNaN(n) ? null : n;
+    }
+
+    function firstInt() {
+        for (var i = 0; i < arguments.length; i++) {
+            var n = toInt(arguments[i]);
+
+            if (n != null) return n;
+        }
+
+        return null;
+    }
+
+    function findPlaylistItem(list, data, ctx) {
+        if (!Array.isArray(list) || !list.length) return null;
+
+        var i, item;
+
+        // item.url может быть функцией отложенного stream — сравниваем только значения
+        if (data && data.url != null) {
+            for (i = 0; i < list.length; i++) {
+                item = list[i];
+                if (item && typeof item === 'object' && item.url === data.url) return item;
+            }
+        }
+
+        var other = ctx && Array.isArray(ctx.playlist) && ctx.playlist !== list ? ctx.playlist : null;
+
+        if (other && data && data.url != null) {
+            for (i = 0; i < other.length; i++) {
+                item = other[i];
+                if (item && typeof item === 'object' && item.url === data.url) return item;
+            }
+        }
+
+        var source = other || list;
+
+        for (i = 0; i < source.length; i++) {
+            item = source[i];
+            if (item && typeof item === 'object' && item.selected === true) return item;
+        }
+
+        if (ctx && isNumber(ctx.playlistPosition) && ctx.playlistPosition >= 0 && source[ctx.playlistPosition]) {
+            return source[ctx.playlistPosition];
+        }
+
+        return null;
+    }
+
+    function isNonTmdbCard(card) {
+        return /^lampakit_/.test(String(card && card.source || ''));
+    }
+
+    function extractMeta(data, ctx) {
+        data = data && typeof data === 'object' ? data : {};
+        ctx = ctx || {};
+
+        var season = firstInt(data.season, data.season_number);
+        var episode = firstInt(data.episode, data.episode_number);
+
+        var tl = data.timeline && typeof data.timeline === 'object' ? data.timeline : null;
+
+        if (season == null && tl) season = firstInt(tl.season, tl.season_number);
+        if (episode == null && tl) episode = firstInt(tl.episode, tl.episode_number);
+
+        var list = Array.isArray(data.playlist) ? data.playlist : (Array.isArray(ctx.playlist) ? ctx.playlist : null);
+        var item = findPlaylistItem(list, data, ctx);
+
+        if (item) {
+            if (season == null) season = firstInt(item.season, item.season_number, item.s);
+            if (episode == null) episode = firstInt(item.episode, item.episode_number, item.e);
+
+            var itemTl = item.timeline && typeof item.timeline === 'object' ? item.timeline : null;
+
+            if (itemTl) {
+                if (season == null) season = firstInt(itemTl.season, itemTl.season_number);
+                if (episode == null) episode = firstInt(itemTl.episode, itemTl.episode_number);
+            }
+        }
+
+        if ((season == null || episode == null) && data.title) {
+            var match = String(data.title).match(/[Ss](\d+)[\s._-]*[Ee](\d+)/);
+
+            if (match) {
+                if (season == null) season = toInt(match[1]);
+                if (episode == null) episode = toInt(match[2]);
+            }
+        }
+
+        var tmdb = null;
+        var imdb = null;
+        var cards = [];
+
+        if (data.card) cards.push(data.card);
+        if (data.movie) cards.push(data.movie);
+
+        var active = ctx.activity;
+
+        if (active) {
+            if (active.card) cards.push(active.card);
+            if (active.movie) cards.push(active.movie);
+        }
+
+        for (var i = 0; i < cards.length; i++) {
+            var card = cards[i];
+
+            if (!card || typeof card !== 'object') continue;
+
+            if (tmdb == null) {
+                var mapped = toInt(card.tmdb_id);
+
+                if (mapped > 0) {
+                    tmdb = mapped;
+                }
+                else if (!isNonTmdbCard(card)) {
+                    var id = toInt(card.id);
+
+                    if (id > 0) tmdb = id;
+                }
+            }
+
+            if (!imdb && card.imdb_id) imdb = card.imdb_id;
+        }
+
+        return { tmdb: tmdb, imdb: imdb, season: season, episode: episode };
+    }
+
     if (typeof module === 'object' && module.exports) {
         module.exports = {
             LIMITS: LIMITS,
@@ -289,7 +450,8 @@
             sanitizeSegments: sanitizeSegments,
             makeCacheRecord: makeCacheRecord,
             isFresh: isFresh,
-            isLegacyCacheKey: isLegacyCacheKey
+            isLegacyCacheKey: isLegacyCacheKey,
+            extractMeta: extractMeta
         };
 
         return;
@@ -614,51 +776,24 @@
 
     // ===== метаданные эпизода =====
 
-    function toInt(value) {
-        var n = parseInt(value, 10);
+    function playerMeta(data) {
+        var ctx = { activity: null, playlist: null, playlistPosition: -1 };
 
-        return isNaN(n) ? null : n;
-    }
+        try { ctx.activity = window.Lampa.Activity.active(); }
+        catch (e) { /* вне экрана активности */ }
 
-    function extractMeta(data) {
-        var meta = { tmdb: null, imdb: null, season: null, episode: null };
-        var card = data && data.card;
+        try {
+            var playlist = window.Lampa.PlayerPlaylist;
 
-        if (!card) {
-            try {
-                var activity = window.Lampa.Activity.active();
-                card = activity && (activity.card || activity.movie);
-            }
-            catch (e) { card = null; }
-        }
+            if (playlist && typeof playlist.get === 'function') {
+                ctx.playlist = playlist.get();
 
-        if (card) {
-            meta.tmdb = toInt(card.id);
-            meta.imdb = card.imdb_id || null;
-        }
-
-        meta.season = toInt(data && data.season);
-        meta.episode = toInt(data && data.episode);
-
-        if ((meta.season == null || meta.episode == null) && data && data.title) {
-            var match = String(data.title).match(/[Ss](\d+)[\s._-]*[Ee](\d+)/);
-
-            if (match) {
-                if (meta.season == null) meta.season = toInt(match[1]);
-                if (meta.episode == null) meta.episode = toInt(match[2]);
+                if (typeof playlist.position === 'function') ctx.playlistPosition = playlist.position();
             }
         }
+        catch (e) { /* старый клиент без PlayerPlaylist */ }
 
-        if ((meta.season == null || meta.episode == null) && data && Array.isArray(data.playlist)) {
-            data.playlist.forEach(function (item) {
-                if (!item || item.url !== data.url) return;
-
-                if (meta.season == null) meta.season = toInt(item.season != null ? item.season : item.s);
-                if (meta.episode == null) meta.episode = toInt(item.episode != null ? item.episode : item.e);
-            });
-        }
-
-        return meta;
+        return extractMeta(data, ctx);
     }
 
     // ===== кнопки =====
@@ -969,7 +1104,7 @@
 
         if (!isEnabled()) return;
 
-        var meta = extractMeta(data);
+        var meta = playerMeta(data);
 
         if (!meta.tmdb && !meta.imdb) {
             log('skip: no tmdb/imdb id', meta);

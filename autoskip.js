@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.2.1';
+    var VERSION = '1.3.0';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
@@ -15,12 +15,21 @@
         introdb_submissions: 2,   // минимум отправок TheIntroDB для одиночного сегмента
         introdb_confidence: 0.7,  // минимум confidence TheIntroDB для одиночного сегмента
         introhater_votes: 2,      // минимум голосов IntroHater для одиночного сегмента
-        cache_days: 7,
+        cache_days: 7,            // TTL записи с сегментами
+        cache_miss_hours: 6,      // TTL пустой записи: «данных пока нет»
         cache_max: 120,
+        retry_tries: 2,           // попытки при сбое источника
+        retry_delay: 1500,        // пауза между попытками, мс
         auto_countdown: 4,
         return_countdown: 4,
         request_timeout: 5000
     };
+
+    var CACHE_VERSION = 2;
+    var CACHE_PREFIX = 'autoskip_v' + CACHE_VERSION + '_';
+    var LEGACY_INDEX = 'autoskip_index';
+    var BUILTIN_KEY = 'autoskip_builtin';
+    var LEGACY_CACHE_RE = /^autoskip_(?:tt\d+|\d+)_s\d+_e\d+$/;
 
     var TYPES = ['intro', 'recap', 'credits', 'preview'];
 
@@ -230,14 +239,57 @@
         return null;
     }
 
+    function buildCacheKey(meta) {
+        return CACHE_PREFIX + (meta.tmdb || meta.imdb) + '_s' + meta.season + '_e' + meta.episode;
+    }
+
+    function sanitizeSegments(list) {
+        if (!Array.isArray(list)) return [];
+
+        return list.filter(function (seg) {
+            return seg && typeof seg === 'object' && isNumber(seg.start) && seg.start >= 0 &&
+                (seg.end == null || (isNumber(seg.end) && seg.end > seg.start));
+        });
+    }
+
+    function makeCacheRecord(segments, now) {
+        now = isNumber(now) ? now : Date.now();
+
+        var list = Array.isArray(segments) ? segments : [];
+
+        return {
+            t: now,
+            ttl: list.length ? LIMITS.cache_days * 86400000 : LIMITS.cache_miss_hours * 3600000,
+            v: list
+        };
+    }
+
+    function isFresh(record, now) {
+        now = isNumber(now) ? now : Date.now();
+
+        return Boolean(record && typeof record === 'object' &&
+            isNumber(record.t) && isNumber(record.ttl) && record.ttl > 0 &&
+            now - record.t <= record.ttl);
+    }
+
+    function isLegacyCacheKey(key) {
+        return typeof key === 'string' && LEGACY_CACHE_RE.test(key);
+    }
+
     if (typeof module === 'object' && module.exports) {
         module.exports = {
             LIMITS: LIMITS,
+            CACHE_PREFIX: CACHE_PREFIX,
             parseTheIntroDb: parseTheIntroDb,
             parseIntroHater: parseIntroHater,
             mergeSources: mergeSources,
             overlapRatio: overlapRatio,
-            findSegment: findSegment
+            findSegment: findSegment,
+            buildCacheKey: buildCacheKey,
+            sanitizeSegments: sanitizeSegments,
+            makeCacheRecord: makeCacheRecord,
+            isFresh: isFresh,
+            isLegacyCacheKey: isLegacyCacheKey
         };
 
         return;
@@ -251,6 +303,18 @@
         skip: null,
         token: 0
     };
+
+    function log() {
+        var args = Array.prototype.slice.call(arguments);
+
+        args.unshift('[autoskip]');
+
+        try {
+            var fn = typeof console.debug === 'function' ? console.debug : console.log;
+            fn.apply(console, args);
+        }
+        catch (e) { /* консоль недоступна */ }
+    }
 
     function isEnabled() {
         return window.Lampa.Storage.field('autoskip_enabled') !== false;
@@ -268,17 +332,17 @@
     function applyBuiltin() {
         try {
             var Storage = window.Lampa.Storage;
-            var saved = localStorage.getItem('autoskip_builtin');
+            var saved = localStorage.getItem(BUILTIN_KEY);
 
             if (isEnabled()) {
                 if (Storage.get('player_segments_skip', 'auto') !== 'none') {
-                    if (saved === null) localStorage.setItem('autoskip_builtin', Storage.get('player_segments_skip', 'auto'));
+                    if (saved === null) localStorage.setItem(BUILTIN_KEY, Storage.get('player_segments_skip', 'auto'));
                     Storage.set('player_segments_skip', 'none');
                 }
             }
             else if (saved !== null) {
                 Storage.set('player_segments_skip', saved);
-                localStorage.removeItem('autoskip_builtin');
+                localStorage.removeItem(BUILTIN_KEY);
             }
         }
         catch (e) { /* хранилище недоступно — плагин всё равно работает */ }
@@ -304,28 +368,49 @@
                 xhr.timeout = timeout;
                 xhr.setRequestHeader('Accept', 'application/json');
                 xhr.onload = function () {
-                    // 204/404 — валидный ответ «данных нет», его можно кэшировать
-                    if (xhr.status === 204 || xhr.status === 404) return finish({ ok: true, body: null });
-                    if (xhr.status < 200 || xhr.status >= 300) return finish({ ok: false, body: null });
+                    // 204/404 — валидный ответ «данных нет»
+                    if (xhr.status === 204 || xhr.status === 404) return finish({ ok: true, empty: true, body: null });
+                    if (xhr.status < 200 || xhr.status >= 300) return finish({ ok: false, status: xhr.status });
 
                     try {
                         finish({ ok: true, body: JSON.parse(xhr.responseText) });
                     }
                     catch (e) {
-                        finish({ ok: false, body: null });
+                        finish({ ok: false, error: 'json' });
                     }
                 };
-                xhr.onerror = xhr.ontimeout = function () { finish({ ok: false, body: null }); };
+                xhr.onerror = function () { finish({ ok: false, error: 'network' }); };
+                xhr.ontimeout = function () { finish({ ok: false, error: 'timeout' }); };
                 xhr.send();
             }
             catch (e) {
-                finish({ ok: false, body: null });
+                finish({ ok: false, error: 'xhr' });
             }
         });
     }
 
-    function cacheKey(meta) {
-        return 'autoskip_' + (meta.tmdb || meta.imdb) + '_s' + meta.season + '_e' + meta.episode;
+    // Повторяем только сетевые сбои; 204/404 — валидный ответ «данных нет»
+    function fetchWithRetry(url, timeout, tries, delay) {
+        tries = tries || LIMITS.retry_tries;
+        delay = delay == null ? LIMITS.retry_delay : delay;
+
+        var attempt = 0;
+
+        function run() {
+            attempt++;
+
+            return fetchJson(url, timeout).then(function (res) {
+                if (res.ok || attempt >= tries) return res;
+
+                log('retry', attempt, url, res.status || res.error || 'error');
+
+                return new Promise(function (resolve) {
+                    setTimeout(function () { resolve(run()); }, delay * attempt);
+                });
+            });
+        }
+
+        return run();
     }
 
     function cacheGet(key) {
@@ -336,73 +421,178 @@
 
             var item = JSON.parse(raw);
 
-            if (!item || !isNumber(item.ts) || Date.now() - item.ts > LIMITS.cache_days * 86400000) {
+            if (!isFresh(item, Date.now()) || !Array.isArray(item.v)) {
                 localStorage.removeItem(key);
                 return null;
             }
 
-            if (!Array.isArray(item.segments)) return null;
-
-            return item.segments.filter(function (seg) {
-                return seg && isNumber(seg.start) && seg.start >= 0 &&
-                    (seg.end == null || (isNumber(seg.end) && seg.end > seg.start));
-            });
+            return sanitizeSegments(item.v);
         }
         catch (e) {
             return null;
         }
     }
 
-    function indexGet() {
-        try {
-            var list = JSON.parse(localStorage.getItem('autoskip_index') || '[]');
+    function storageKeys(filter) {
+        var keys = [];
 
-            return Array.isArray(list) ? list : [];
+        try {
+            for (var i = 0; i < localStorage.length; i++) {
+                var k = localStorage.key(i);
+
+                if (k && filter(k)) keys.push(k);
+            }
+        }
+        catch (e) { /* хранилище недоступно */ }
+
+        return keys;
+    }
+
+    function cacheTime(key) {
+        try {
+            var item = JSON.parse(localStorage.getItem(key));
+
+            return item && isNumber(item.t) ? item.t : 0;
         }
         catch (e) {
-            return [];
+            return 0;
         }
     }
 
     function cacheSet(key, segments) {
         try {
-            var index = indexGet();
+            localStorage.setItem(key, JSON.stringify(makeCacheRecord(segments, Date.now())));
 
-            localStorage.setItem(key, JSON.stringify({ ts: Date.now(), segments: segments }));
+            var keys = storageKeys(function (k) { return k.indexOf(CACHE_PREFIX) === 0; });
 
-            if (index.indexOf(key) === -1) index.push(key);
+            if (keys.length <= LIMITS.cache_max) return;
 
-            while (index.length > LIMITS.cache_max) localStorage.removeItem(index.shift());
+            keys.sort(function (a, b) { return cacheTime(a) - cacheTime(b); });
 
-            localStorage.setItem('autoskip_index', JSON.stringify(index));
+            while (keys.length > LIMITS.cache_max) localStorage.removeItem(keys.shift());
         }
-        catch (e) { /* кеш не обязателен */ }
+        catch (e) { log('cache write failed', e && e.message); }
+    }
+
+    function migrateLegacyCache() {
+        var removed = 0;
+
+        try {
+            var keys = storageKeys(function (k) { return isLegacyCacheKey(k); });
+
+            keys.forEach(function (k) { localStorage.removeItem(k); removed++; });
+
+            if (localStorage.getItem(LEGACY_INDEX) !== null) {
+                localStorage.removeItem(LEGACY_INDEX);
+                removed++;
+            }
+        }
+        catch (e) { /* миграция не критична */ }
+
+        if (removed) log('removed legacy cache entries:', removed);
+    }
+
+    function clearCache() {
+        var removed = 0;
+
+        try {
+            var keys = storageKeys(function (k) {
+                return k.indexOf(CACHE_PREFIX) === 0 || isLegacyCacheKey(k) || k === LEGACY_INDEX;
+            });
+
+            keys.forEach(function (k) { localStorage.removeItem(k); removed++; });
+        }
+        catch (e) { /* хранилище недоступно */ }
+
+        log('cache cleared, keys removed:', removed);
+
+        return removed;
+    }
+
+    function debugCache(now) {
+        now = isNumber(now) ? now : Date.now();
+
+        var rows = storageKeys(function (k) {
+            return k.indexOf(CACHE_PREFIX) === 0 || isLegacyCacheKey(k) || k === LEGACY_INDEX;
+        }).map(function (k) {
+            var row = { key: k };
+
+            try {
+                var item = JSON.parse(localStorage.getItem(k));
+
+                if (Array.isArray(item)) {
+                    row.format = 'legacy';
+                    row.count = item.length;
+                }
+                else if (item && typeof item === 'object') {
+                    row.ageMin = isNumber(item.t) ? Math.round((now - item.t) / 60000) : null;
+                    row.ttlMin = isNumber(item.ttl) ? Math.round(item.ttl / 60000) : null;
+                    row.count = Array.isArray(item.v) ? item.v.length : 0;
+                    row.fresh = isFresh(item, now);
+                }
+                else {
+                    row.broken = true;
+                }
+            }
+            catch (e) {
+                row.broken = true;
+            }
+
+            return row;
+        });
+
+        if (typeof console !== 'undefined') {
+            if (typeof console.table === 'function') console.table(rows);
+            else log('cache:', rows);
+        }
+
+        return rows;
+    }
+
+    function sourceStatus(res) {
+        if (!res) return 'none';
+        if (res.ok) return res.empty ? 'empty' : 'ok';
+        return 'err:' + (res.status || res.error || 'unknown');
     }
 
     function load(meta) {
-        var key = cacheKey(meta);
+        var key = buildCacheKey(meta);
         var cached = cacheGet(key);
 
-        if (cached) return Promise.resolve(cached);
+        if (cached) {
+            log('cache hit', key, cached.length);
+            return Promise.resolve(cached);
+        }
+
+        log('cache miss', key);
 
         var id = meta.tmdb ? 'tmdb_id=' + meta.tmdb : 'imdb_id=' + meta.imdb;
-        var introdb = fetchJson(
+        var introdb = fetchWithRetry(
             'https://api.theintrodb.org/v4/media?' + id + '&season=' + meta.season + '&episode=' + meta.episode + '&details=true',
             LIMITS.request_timeout
         );
 
         var hater = meta.imdb
-            ? fetchJson(
+            ? fetchWithRetry(
                 'https://introhater.com/api/segments/' + meta.imdb + ':' + meta.season + ':' + meta.episode,
                 LIMITS.request_timeout
             )
-            : Promise.resolve({ ok: true, body: null });
+            : Promise.resolve({ ok: true, empty: true, body: null });
 
         return Promise.all([introdb, hater]).then(function (res) {
             var segments = mergeSources(parseTheIntroDb(res[0].body), parseIntroHater(res[1].body));
 
+            log('fetch', key, 'sources:', sourceStatus(res[0]), sourceStatus(res[1]), 'segments:', segments.length);
+
             // Сбой источника не кэшируем: иначе серия останется без пропуска на неделю
-            if (res[0].ok && res[1].ok) cacheSet(key, segments);
+            if (res[0].ok && res[1].ok) {
+                cacheSet(key, segments);
+                log('cache write', key, 'segments:', segments.length,
+                    'ttlMin:', segments.length ? LIMITS.cache_days * 1440 : LIMITS.cache_miss_hours * 60);
+            }
+            else {
+                log('not cached: source failed', key);
+            }
 
             return segments;
         });
@@ -767,8 +957,15 @@
 
         var meta = extractMeta(data);
 
-        if (!meta.tmdb && !meta.imdb) return;
-        if (meta.season == null || meta.episode == null) return;
+        if (!meta.tmdb && !meta.imdb) {
+            log('skip: no tmdb/imdb id', meta);
+            return;
+        }
+
+        if (meta.season == null || meta.episode == null) {
+            log('skip: no season/episode', meta);
+            return;
+        }
 
         load(meta).then(function (segments) {
             if (token !== state.token) return;
@@ -863,6 +1060,13 @@
         addParam('autoskip_type_recap', 'Рекап', 'Пропускать сегменты recap', true);
         addParam('autoskip_type_credits', 'Титры', 'Пропускать сегменты credits', true);
         addParam('autoskip_type_preview', 'Превью', 'Пропускать сегменты preview', false);
+
+        window.Lampa.SettingsApi.addParam({
+            component: 'autoskip',
+            param: { name: 'autoskip_clear_cache', type: 'button' },
+            field: { name: 'Сбросить кэш пропусков', description: 'Удалить сохранённые сегменты и запросить их заново' },
+            onChange: function () { clearCache(); }
+        });
     }
 
     // ===== запуск =====
@@ -882,16 +1086,25 @@
 
         inited = true;
 
+        migrateLegacyCache();
         initSettings();
         addController();
         applyBuiltin();
+
+        window.autoskip = {
+            version: VERSION,
+            cacheVersion: CACHE_VERSION,
+            clearCache: clearCache,
+            debugCache: debugCache,
+            LIMITS: LIMITS
+        };
 
         Lampa.Player.listener.follow('start', onStart);
         Lampa.Player.listener.follow('destroy', onDestroy);
         Lampa.PlayerVideo.listener.follow('timeupdate', function (e) { onTime(e.current); });
         Lampa.PlayerVideo.listener.follow('loadeddata', drawBands);
 
-        console.log('[autoskip] ready v' + VERSION);
+        log('ready v' + VERSION);
     }
 
     if (window.Lampa && window.Lampa.Listener) {

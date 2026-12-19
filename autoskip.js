@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.3.0';
+    var VERSION = '1.3.1';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
@@ -310,11 +310,13 @@
         args.unshift('[autoskip]');
 
         try {
-            var fn = typeof console.debug === 'function' ? console.debug : console.log;
+            var fn = typeof console.log === 'function' ? console.log : console.info;
             fn.apply(console, args);
         }
         catch (e) { /* консоль недоступна */ }
     }
+
+    log('loaded v' + VERSION);
 
     function isEnabled() {
         return window.Lampa.Storage.field('autoskip_enabled') !== false;

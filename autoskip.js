@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.4.1';
+    var VERSION = '1.4.2';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
@@ -103,16 +103,19 @@
             var type = labelType(s.label);
             if (!type) return;
 
-            var start = Number(s.start);
-            var end = Number(s.end);
+            // start:null у IntroHater — не «начало файла», а мусор; Number(null) === 0
+            var start = s.start == null ? NaN : Number(s.start);
+            var end = s.end == null ? NaN : Number(s.end);
 
             if (!isNumber(start) || start < 0 || !isNumber(end) || end <= start) return;
+
+            var votes = Number(s.votes);
 
             out.push({
                 type: type,
                 start: start,
                 end: end,
-                votes: s.votes || 0,
+                votes: isNumber(votes) && votes > 0 ? votes : 0,
                 verified: s.verified === true
             });
         });
@@ -120,6 +123,8 @@
         return out;
     }
 
+    // Два открытых конца (end:null) не считаются согласными — «короткий» интервал бесконечен.
+    // Для credits «до конца файла» достаточно одного подтверждённого источника (fallback)
     function overlapRatio(a, b) {
         var aEnd = a.end == null ? Infinity : a.end;
         var bEnd = b.end == null ? Infinity : b.end;
@@ -303,6 +308,22 @@
             now - record.t <= record.ttl);
     }
 
+    // Возвращает ключи к удалению, чтобы после добавления одной новой записи
+    // в кэше осталось не больше max записей
+    function pruneKeys(entries, max) {
+        if (!Array.isArray(entries) || !isNumber(max) || max < 1) return [];
+
+        var sorted = entries.filter(function (e) {
+            return e && typeof e === 'object' && typeof e.key === 'string' && isNumber(e.t);
+        }).sort(function (a, b) { return a.t - b.t; });
+
+        var extra = sorted.length - max + 1;
+
+        if (extra <= 0) return [];
+
+        return sorted.slice(0, extra).map(function (e) { return e.key; });
+    }
+
     function isLegacyCacheKey(key) {
         return typeof key === 'string' && LEGACY_CACHE_RE.test(key);
     }
@@ -317,7 +338,8 @@
         for (var i = 0; i < arguments.length; i++) {
             var n = toInt(arguments[i]);
 
-            if (n != null) return n;
+            // Отрицательные season/episode не валидны; 0 (спецвыпуски) остаётся
+            if (n != null && n >= 0) return n;
         }
 
         return null;
@@ -450,6 +472,7 @@
             sanitizeSegments: sanitizeSegments,
             makeCacheRecord: makeCacheRecord,
             isFresh: isFresh,
+            pruneKeys: pruneKeys,
             isLegacyCacheKey: isLegacyCacheKey,
             extractMeta: extractMeta
         };
@@ -546,26 +569,29 @@
                 xhr.onload = function () {
                     // 204/404 — валидный ответ «данных нет»
                     if (xhr.status === 204 || xhr.status === 404) return finish({ ok: true, empty: true, body: null });
-                    if (xhr.status < 200 || xhr.status >= 300) return finish({ ok: false, status: xhr.status });
+                    if (xhr.status < 200 || xhr.status >= 300) return finish({ ok: false, retry: true, status: xhr.status });
 
                     try {
                         finish({ ok: true, body: JSON.parse(xhr.responseText) });
                     }
                     catch (e) {
-                        finish({ ok: false, error: 'json' });
+                        // Битый JSON: не ретраим (ответ не изменится) и не кэшируем как «пусто»,
+                        // чтобы не блокировать пропуск на 6 часов
+                        finish({ ok: false, retry: false, error: 'json' });
                     }
                 };
-                xhr.onerror = function () { finish({ ok: false, error: 'network' }); };
-                xhr.ontimeout = function () { finish({ ok: false, error: 'timeout' }); };
+                xhr.onerror = function () { finish({ ok: false, retry: true, error: 'network' }); };
+                xhr.ontimeout = function () { finish({ ok: false, retry: true, error: 'timeout' }); };
                 xhr.send();
             }
             catch (e) {
-                finish({ ok: false, error: 'xhr' });
+                finish({ ok: false, retry: true, error: 'xhr' });
             }
         });
     }
 
-    // Повторяем только сетевые сбои; 204/404 — валидный ответ «данных нет»
+    // Повторяем только сетевые сбои (retry:true); 204/404 — валидное «пусто».
+    // tries=0 всё равно даёт одну попытку (attempt=1 >= 0)
     function fetchWithRetry(url, timeout, tries, delay) {
         tries = tries || LIMITS.retry_tries;
         delay = delay == null ? LIMITS.retry_delay : delay;
@@ -576,7 +602,7 @@
             attempt++;
 
             return fetchJson(url, timeout).then(function (res) {
-                if (res.ok || attempt >= tries) return res;
+                if (res.ok || res.retry === false || attempt >= tries) return res;
 
                 log('retry', attempt, url, res.status || res.error || 'error');
 
@@ -637,15 +663,17 @@
 
     function cacheSet(key, segments) {
         try {
+            // Сначала вытесняем самые старые: при заполненной квоте setItem
+            // выбросит QuotaExceededError до того, как вытеснение успеет сработать
+            var candidates = storageKeys(function (k) {
+                return k !== key && k.indexOf(CACHE_PREFIX) === 0;
+            }).map(function (k) { return { key: k, t: cacheTime(k) }; });
+
+            pruneKeys(candidates, LIMITS.cache_max).forEach(function (k) {
+                localStorage.removeItem(k);
+            });
+
             localStorage.setItem(key, JSON.stringify(makeCacheRecord(segments, Date.now())));
-
-            var keys = storageKeys(function (k) { return k.indexOf(CACHE_PREFIX) === 0; });
-
-            if (keys.length <= LIMITS.cache_max) return;
-
-            keys.sort(function (a, b) { return cacheTime(a) - cacheTime(b); });
-
-            while (keys.length > LIMITS.cache_max) localStorage.removeItem(keys.shift());
         }
         catch (e) { log('cache write failed', e && e.message); }
     }
@@ -750,7 +778,7 @@
 
         var hater = meta.imdb
             ? fetchWithRetry(
-                'https://introhater.com/api/segments/' + meta.imdb + ':' + meta.season + ':' + meta.episode,
+                'https://introhater.com/api/segments/' + encodeURIComponent(meta.imdb) + ':' + meta.season + ':' + meta.episode,
                 LIMITS.request_timeout
             )
             : Promise.resolve({ ok: true, empty: true, body: null });
@@ -1011,6 +1039,8 @@
 
         seek(to);
 
+        // state.skip живёт до следующего пропуска: если окно «Вернуть» истекло,
+        // сегмент остаётся done — окно возврата закрыто, повторно не предлагаем
         state.skip = { from: from, seg: seg };
 
         showButton({
@@ -1248,6 +1278,7 @@
             cacheVersion: CACHE_VERSION,
             clearCache: clearCache,
             debugCache: debugCache,
+            segments: function () { return state.segments; },
             LIMITS: LIMITS
         };
 

@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.4.0';
+    var VERSION = '1.4.1';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
@@ -820,7 +820,7 @@
             '.autoskip-btn{position:absolute;right:1.5em;bottom:1.5em;z-index:20;display:flex;align-items:center;padding:.85em 1.35em;border-radius:2em;',
             'background:rgba(28,28,28,.72);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);color:#fff;font-size:1.4em;line-height:1.2;',
             'box-shadow:0 4px 18px rgba(0,0,0,.35);transition:bottom .3s,opacity .2s,transform .2s,background .2s,box-shadow .2s;cursor:pointer}',
-            '.autoskip-btn.focus,.autoskip-btn:hover{background:rgba(48,48,48,.9);box-shadow:0 0 0 .1em rgba(255,255,255,.85),0 4px 18px rgba(0,0,0,.4)}',
+            '.autoskip-btn.focus,.autoskip-btn:hover{background:rgba(48,48,48,.9);box-shadow:0 0 0 .03em rgba(255,255,255,.3),0 4px 18px rgba(0,0,0,.4)}',
             '.autoskip-btn.autoskip-hide{display:none}',
             '.autoskip-btn__hint{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:2em;height:2em;margin-left:.75em}',
             '.autoskip-btn__ring{position:absolute;left:0;top:0;width:100%;height:100%;transform:rotate(-90deg);overflow:visible;pointer-events:none}',

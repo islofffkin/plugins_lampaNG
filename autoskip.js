@@ -7,15 +7,17 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.4.2';
+    var VERSION = '1.5.0';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
+        coverage: 0.6,            // короткий сегмент должен покрывать ≥60 % длинного, иначе это расхождение
         min_length: 5,            // сегменты короче не предлагаем: это лого/бамперы
         introdb_submissions: 2,   // минимум отправок TheIntroDB для одиночного сегмента
         introdb_confidence: 0.7,  // высокая confidence TheIntroDB
         introdb_submissions_high: 5, // много отправок TheIntroDB — доверяем и при низкой confidence
         introhater_votes: 2,      // минимум голосов IntroHater для одиночного сегмента
+        anime_tolerance: 30,      // допуск episodeLength AniSkip до нашей длительности, сек
         cache_days: 7,            // TTL записи с сегментами
         cache_miss_hours: 6,      // TTL пустой записи: «данных пока нет»
         cache_max: 120,
@@ -26,8 +28,9 @@
         request_timeout: 5000
     };
 
-    var CACHE_VERSION = 2;
+    var CACHE_VERSION = 3;
     var CACHE_PREFIX = 'autoskip_v' + CACHE_VERSION + '_';
+    var PREV_CACHE_PREFIX = 'autoskip_v2_';
     var LEGACY_INDEX = 'autoskip_index';
     var BUILTIN_KEY = 'autoskip_builtin';
     var LEGACY_CACHE_RE = /^autoskip_(?:tt\d+|\d+)_s\d+_e\d+$/;
@@ -123,6 +126,76 @@
         return out;
     }
 
+    var SKIPDB_TYPE_MAP = { intro: 'intro', recap: 'recap', outro: 'credits', preview: 'preview' };
+
+    function parseSkipDb(json) {
+        var out = [];
+
+        if (!json || typeof json !== 'object' || !json.segments || typeof json.segments !== 'object') return out;
+
+        Object.keys(SKIPDB_TYPE_MAP).forEach(function (key) {
+            var seg = json.segments[key];
+            var type = SKIPDB_TYPE_MAP[key];
+
+            if (!seg || typeof seg !== 'object') return;
+
+            var start = Number(seg.start_ms) / 1000;
+            var end = Number(seg.end_ms) / 1000;
+
+            if (!isNumber(start) || start < 0 || !isNumber(end) || end <= start) return;
+
+            out.push({
+                type: type,
+                start: start,
+                end: end,
+                match: typeof seg.match === 'string' ? seg.match : '',
+                confidence: isNumber(seg.confidence) ? seg.confidence : 0
+            });
+        });
+
+        return out;
+    }
+
+    var ANISKIP_TYPE_MAP = { op: 'intro', 'mixed-op': 'intro', ed: 'credits', 'mixed-ed': 'credits', recap: 'recap' };
+
+    // episodeLength=0 отдаёт все варианты релизов; без известной длительности выбрать вариант нельзя
+    function parseAniSkip(json, duration) {
+        var out = [];
+
+        if (!json || typeof json !== 'object' || json.found !== true || !Array.isArray(json.results)) return out;
+        if (!isNumber(duration) || duration <= 0) return out;
+
+        var best = {};
+
+        json.results.forEach(function (r) {
+            if (!r || typeof r !== 'object' || !r.interval || typeof r.interval !== 'object') return;
+
+            var type = ANISKIP_TYPE_MAP[r.skipType];
+            if (!type) return;
+
+            var start = Number(r.interval.startTime);
+            var end = Number(r.interval.endTime);
+            var len = Number(r.episodeLength);
+
+            if (!isNumber(start) || start < 0 || !isNumber(end) || end <= start) return;
+            if (!isNumber(len) || len <= 0) return;
+
+            var diff = Math.abs(len - duration);
+
+            if (diff > LIMITS.anime_tolerance) return;
+
+            var cur = best[type];
+
+            if (!cur || diff < cur.diff) best[type] = { start: start, end: end, diff: diff };
+        });
+
+        Object.keys(best).forEach(function (type) {
+            out.push({ type: type, start: best[type].start, end: best[type].end, source: 'aniskip', tier: 6 });
+        });
+
+        return out;
+    }
+
     // Два открытых конца (end:null) не считаются согласными — «короткий» интервал бесконечен.
     // Для credits «до конца файла» достаточно одного подтверждённого источника (fallback)
     function overlapRatio(a, b) {
@@ -142,13 +215,6 @@
         return inter / shorter;
     }
 
-    function median(values) {
-        var sorted = values.slice().sort(function (x, y) { return x - y; });
-        var mid = Math.floor(sorted.length / 2);
-
-        return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-    }
-
     function trustedTheIntroDb(seg) {
         return seg.submissions >= LIMITS.introdb_submissions &&
             (seg.confidence >= LIMITS.introdb_confidence || seg.submissions >= LIMITS.introdb_submissions_high);
@@ -158,111 +224,140 @@
         return seg.verified || seg.votes >= LIMITS.introhater_votes;
     }
 
-    function ofType(list, type) {
-        return list.filter(function (s) { return s.type === type; });
+    function segLen(seg) {
+        return (seg.end == null ? Infinity : seg.end) - seg.start;
     }
 
-    function bestPair(a, b) {
-        var best = null;
-        var bestRatio = 0;
-
-        a.forEach(function (x) {
-            b.forEach(function (y) {
-                var ratio = overlapRatio(x, y);
-
-                if (ratio >= LIMITS.overlap && ratio > bestRatio) {
-                    bestRatio = ratio;
-                    best = [x, y];
-                }
-            });
-        });
-
-        return best;
-    }
-
-    function combine(a, b) {
+    function single(cand) {
         return {
-            type: a.type,
-            start: Math.round(median([a.start, b.start])),
-            end: a.end == null || b.end == null ? null : Math.round(median([a.end, b.end])),
-            source: 'both'
+            type: cand.type,
+            start: Math.round(cand.start),
+            end: cand.end == null ? null : Math.round(cand.end),
+            source: cand.source,
+            tier: cand.tier == null ? null : cand.tier
         };
     }
 
-    function single(seg, source) {
-        return {
-            type: seg.type,
-            start: Math.round(seg.start),
-            end: seg.end == null ? null : Math.round(seg.end),
-            source: source
-        };
-    }
+    // Единая таблица доверия: по ней берутся границы при согласии и порядок fallback.
+    // У SkipDB confidence — это качество подгонки по длительности, а не согласие сообщества,
+    // поэтому он ранжируется по match, а не по confidence.
+    function tierOf(seg, source) {
+        if (source === 'theintrodb') {
+            if (!trustedTheIntroDb(seg)) return null;
+            return seg.confidence >= LIMITS.introdb_confidence ? 2 : 5;
+        }
 
-    function bestTrustedTheIntroDb(list) {
-        return list.filter(trustedTheIntroDb).sort(function (x, y) {
-            return y.confidence - x.confidence || y.submissions - x.submissions;
-        })[0];
-    }
+        if (source === 'introhater') {
+            if (seg.verified) return 1;
+            return seg.votes >= LIMITS.introhater_votes ? 4 : null;
+        }
 
-    function bestTrustedIntroHater(list) {
-        return list.filter(trustedIntroHater).sort(function (x, y) {
-            return (y.verified ? 1 : 0) - (x.verified ? 1 : 0) || y.votes - x.votes;
-        })[0];
-    }
-
-    // При расхождении источников: verified IntroHater > высокая confidence TheIntroDB >
-    // голоса IntroHater > много отправок TheIntroDB.
-    function pickFallback(a, b) {
-        var hater = bestTrustedIntroHater(b);
-        var introdb = bestTrustedTheIntroDb(a);
-
-        if (hater && hater.verified) return single(hater, 'introhater');
-        if (introdb && introdb.confidence >= LIMITS.introdb_confidence) return single(introdb, 'theintrodb');
-        if (hater) return single(hater, 'introhater');
-        if (introdb) return single(introdb, 'theintrodb');
+        if (source === 'skipdb') return seg.match === 'out-of-range' ? 7 : 3;
+        if (source === 'aniskip') return 6;
 
         return null;
     }
 
-    // Согласие двух источников; при расхождении — лучший подтверждённый. Иначе — ничего.
-    function mergeSources(theintrodb, introhater) {
+    // Оставляем одного лучшего кандидата на тип от каждого источника
+    function reduceByType(list, source) {
+        var best = {};
+
+        (list || []).forEach(function (seg) {
+            var tier = tierOf(seg, source);
+
+            if (tier == null) return;
+
+            var cur = best[seg.type];
+            var better = !cur || tier < cur.tier || (tier === cur.tier && segLen(seg) > segLen(cur));
+
+            if (better) best[seg.type] = { type: seg.type, start: seg.start, end: seg.end, source: source, tier: tier };
+        });
+
+        return Object.keys(best).map(function (key) { return best[key]; });
+    }
+
+    // Согласие: пересечение ≥ overlap доли короткого И покрытие ≥ coverage доли длинного.
+    // Второе отсекает «усечённые» сегменты (SkipDB 14 с против TheIntroDB 99 с).
+    function agree(a, b) {
+        if (a.source === b.source) return false;
+
+        var aEnd = a.end == null ? Infinity : a.end;
+        var bEnd = b.end == null ? Infinity : b.end;
+
+        var start = Math.max(a.start, b.start);
+        var end = Math.min(aEnd, bEnd);
+        var inter = end - start;
+
+        if (!isFinite(start) || inter <= 0) return false;
+
+        var shorter = Math.min(aEnd - a.start, bEnd - b.start);
+        var longer = Math.max(aEnd - a.start, bEnd - b.start);
+
+        if (shorter <= 0 || !isFinite(longer) || longer <= 0) return false;
+
+        return inter / shorter >= LIMITS.overlap && inter / longer >= LIMITS.coverage;
+    }
+
+    function pickForType(group) {
+        var best = null;
+
+        group.forEach(function (a) {
+            group.forEach(function (b) {
+                if (a === b || a.source === b.source || !agree(a, b)) return;
+
+                // Границы — у источника с меньшим tier; при равном tier — более длинный сегмент
+                var head = a.tier < b.tier || (a.tier === b.tier && segLen(a) >= segLen(b)) ? a : b;
+                var minTier = Math.min(a.tier, b.tier);
+
+                if (!best || minTier < best.minTier || (minTier === best.minTier && head.tier < best.head.tier)) {
+                    best = { minTier: minTier, head: head };
+                }
+            });
+        });
+
+        if (best) return best.head;
+
+        // Нет согласия — кандидат с минимальным tier, при равном tier более длинный
+        var sorted = group.slice().sort(function (x, y) { return x.tier - y.tier || segLen(y) - segLen(x); });
+
+        return sorted[0] || null;
+    }
+
+    function mergeCandidates(lists) {
+        var byType = {};
+
+        lists.forEach(function (list) {
+            (list || []).forEach(function (cand) {
+                if (!cand || !cand.type) return;
+
+                (byType[cand.type] = byType[cand.type] || []).push(cand);
+            });
+        });
+
         var out = [];
 
         TYPES.forEach(function (type) {
-            var a = ofType(theintrodb, type);
-            var b = ofType(introhater, type);
+            var group = byType[type];
 
-            if (a.length && b.length) {
-                var pair = bestPair(a, b);
+            if (!group || !group.length) return;
 
-                if (pair) {
-                    out.push(combine(pair[0], pair[1]));
-                    return;
-                }
+            var chosen = pickForType(group);
 
-                var fallback = pickFallback(a, b);
-                if (fallback) out.push(fallback);
-
-                return;
-            }
-
-            var trusted;
-
-            if (a.length) {
-                trusted = bestTrustedTheIntroDb(a);
-                if (trusted) out.push(single(trusted, 'theintrodb'));
-                return;
-            }
-
-            if (b.length) {
-                trusted = bestTrustedIntroHater(b);
-                if (trusted) out.push(single(trusted, 'introhater'));
-            }
+            if (chosen) out.push(single(chosen));
         });
 
         return out.filter(function (seg) {
             return seg.end == null || seg.end - seg.start >= LIMITS.min_length;
         });
+    }
+
+    function mergeSources(theintrodb, introhater, skipdb, aniskip) {
+        return mergeCandidates([
+            reduceByType(theintrodb, 'theintrodb'),
+            reduceByType(introhater, 'introhater'),
+            reduceByType(skipdb, 'skipdb'),
+            aniskip || []
+        ]);
     }
 
     function findSegment(list, time) {
@@ -288,7 +383,7 @@
         });
     }
 
-    function makeCacheRecord(segments, now) {
+    function makeCacheRecord(segments, now, aniskipRaw) {
         now = isNumber(now) ? now : Date.now();
 
         var list = Array.isArray(segments) ? segments : [];
@@ -296,7 +391,8 @@
         return {
             t: now,
             ttl: list.length ? LIMITS.cache_days * 86400000 : LIMITS.cache_miss_hours * 3600000,
-            v: list
+            v: list,
+            ak: aniskipRaw || null
         };
     }
 
@@ -423,6 +519,7 @@
 
         var tmdb = null;
         var imdb = null;
+        var mal = null;
         var cards = [];
 
         if (data.card) cards.push(data.card);
@@ -454,9 +551,21 @@
             }
 
             if (!imdb && card.imdb_id) imdb = card.imdb_id;
+
+            // MAL id есть только у Shikimori/аниме-карточек; у обычных TMDB-карточек card.id — не MAL
+            if (mal == null) {
+                var malId = firstInt(card.mal_id, card.shikimori_id);
+
+                if (malId != null) {
+                    mal = malId;
+                }
+                else if (/^(lampakit_|minimal_shiki)/.test(String(card.source || ''))) {
+                    mal = toInt(card.id);
+                }
+            }
         }
 
-        return { tmdb: tmdb, imdb: imdb, season: season, episode: episode };
+        return { tmdb: tmdb, imdb: imdb, mal: mal, season: season, episode: episode };
     }
 
     if (typeof module === 'object' && module.exports) {
@@ -465,6 +574,8 @@
             CACHE_PREFIX: CACHE_PREFIX,
             parseTheIntroDb: parseTheIntroDb,
             parseIntroHater: parseIntroHater,
+            parseSkipDb: parseSkipDb,
+            parseAniSkip: parseAniSkip,
             mergeSources: mergeSources,
             overlapRatio: overlapRatio,
             findSegment: findSegment,
@@ -486,7 +597,8 @@
         segments: [],
         active: null,
         skip: null,
-        token: 0
+        token: 0,
+        raw: null
     };
 
     function log() {
@@ -628,7 +740,7 @@
                 return null;
             }
 
-            return sanitizeSegments(item.v);
+            return { segments: sanitizeSegments(item.v), aniskipRaw: item.ak || null };
         }
         catch (e) {
             return null;
@@ -661,7 +773,7 @@
         }
     }
 
-    function cacheSet(key, segments) {
+    function cacheSet(key, segments, aniskipRaw) {
         try {
             // Сначала вытесняем самые старые: при заполненной квоте setItem
             // выбросит QuotaExceededError до того, как вытеснение успеет сработать
@@ -673,7 +785,7 @@
                 localStorage.removeItem(k);
             });
 
-            localStorage.setItem(key, JSON.stringify(makeCacheRecord(segments, Date.now())));
+            localStorage.setItem(key, JSON.stringify(makeCacheRecord(segments, Date.now(), aniskipRaw)));
         }
         catch (e) { log('cache write failed', e && e.message); }
     }
@@ -682,7 +794,9 @@
         var removed = 0;
 
         try {
-            var keys = storageKeys(function (k) { return isLegacyCacheKey(k); });
+            var keys = storageKeys(function (k) {
+                return isLegacyCacheKey(k) || k.indexOf(PREV_CACHE_PREFIX) === 0;
+            });
 
             keys.forEach(function (k) { localStorage.removeItem(k); removed++; });
 
@@ -701,7 +815,8 @@
 
         try {
             var keys = storageKeys(function (k) {
-                return k.indexOf(CACHE_PREFIX) === 0 || isLegacyCacheKey(k) || k === LEGACY_INDEX;
+                return k.indexOf(CACHE_PREFIX) === 0 || k.indexOf(PREV_CACHE_PREFIX) === 0 ||
+                    isLegacyCacheKey(k) || k === LEGACY_INDEX;
             });
 
             keys.forEach(function (k) { localStorage.removeItem(k); removed++; });
@@ -764,33 +879,65 @@
         var cached = cacheGet(key);
 
         if (cached) {
-            log('cache hit', key, cached.length);
-            return Promise.resolve(cached);
+            log('cache hit', key, cached.segments.length);
+
+            return Promise.resolve({
+                segments: cached.segments,
+                lists: [cached.segments.map(function (seg) {
+                    return { type: seg.type, start: seg.start, end: seg.end, source: seg.source, tier: seg.tier, seg: seg };
+                })],
+                aniskipRaw: cached.aniskipRaw
+            });
         }
 
         log('cache miss', key);
 
         var id = meta.tmdb ? 'tmdb_id=' + meta.tmdb : 'imdb_id=' + meta.imdb;
-        var introdb = fetchWithRetry(
-            'https://api.theintrodb.org/v4/media?' + id + '&season=' + meta.season + '&episode=' + meta.episode + '&details=true',
-            LIMITS.request_timeout
-        );
-
-        var hater = meta.imdb
-            ? fetchWithRetry(
-                'https://introhater.com/api/segments/' + encodeURIComponent(meta.imdb) + ':' + meta.season + ':' + meta.episode,
+        var requests = [
+            // TheIntroDB
+            fetchWithRetry(
+                'https://api.theintrodb.org/v4/media?' + id + '&season=' + meta.season + '&episode=' + meta.episode + '&details=true',
                 LIMITS.request_timeout
-            )
-            : Promise.resolve({ ok: true, empty: true, body: null });
+            ),
+            // IntroHater
+            meta.imdb
+                ? fetchWithRetry(
+                    'https://introhater.com/api/segments/' + encodeURIComponent(meta.imdb) + ':' + meta.season + ':' + meta.episode,
+                    LIMITS.request_timeout
+                )
+                : Promise.resolve({ ok: true, empty: true, body: null }),
+            // SkipDB
+            meta.imdb
+                ? fetchWithRetry(
+                    'https://skipdb.tv/api/segments?imdb_id=' + encodeURIComponent(meta.imdb) + '&season=' + meta.season + '&episode=' + meta.episode,
+                    LIMITS.request_timeout
+                )
+                : Promise.resolve({ ok: true, empty: true, body: null }),
+            // AniSkip (episodeLength=0 — все варианты релизов; вариант выбирается по длительности вторым проходом)
+            meta.mal
+                ? fetchJson(
+                    'https://api.aniskip.com/v2/skip-times/' + meta.mal + '/' + meta.episode +
+                    '?types[]=op&types[]=ed&types[]=recap&types[]=mixed-op&types[]=mixed-ed&episodeLength=0',
+                    LIMITS.request_timeout
+                )
+                : Promise.resolve({ ok: true, empty: true, body: null })
+        ];
 
-        return Promise.all([introdb, hater]).then(function (res) {
-            var segments = mergeSources(parseTheIntroDb(res[0].body), parseIntroHater(res[1].body));
+        return Promise.all(requests).then(function (res) {
+            var raw = {
+                theintrodb: parseTheIntroDb(res[0].body),
+                introhater: parseIntroHater(res[1].body),
+                skipdb: parseSkipDb(res[2].body),
+                aniskipRaw: res[3].body
+            };
 
-            log('fetch', key, 'sources:', sourceStatus(res[0]), sourceStatus(res[1]), 'segments:', segments.length);
+            var segments = mergeSources(raw.theintrodb, raw.introhater, raw.skipdb, []);
+
+            log('fetch', key, 'sources:', sourceStatus(res[0]), sourceStatus(res[1]), sourceStatus(res[2]), sourceStatus(res[3]), 'segments:', segments.length);
 
             // Сбой источника не кэшируем: иначе серия останется без пропуска на неделю
-            if (res[0].ok && res[1].ok) {
-                cacheSet(key, segments);
+            if (res[0].ok && res[1].ok && res[2].ok && res[3].ok) {
+                cacheSet(key, segments, raw.aniskipRaw);
                 log('cache write', key, 'segments:', segments.length,
                     'ttlMin:', segments.length ? LIMITS.cache_days * 1440 : LIMITS.cache_miss_hours * 60);
             }
@@ -798,8 +945,33 @@
                 log('not cached: source failed', key);
             }
 
-            return segments;
+            var lists = [
+                reduceByType(raw.theintrodb, 'theintrodb'),
+                reduceByType(raw.introhater, 'introhater'),
+                reduceByType(raw.skipdb, 'skipdb')
+            ];
+
+            return { segments: segments, lists: lists, aniskipRaw: raw.aniskipRaw };
         });
+    }
+
+    // Второй проход AniSkip: вариант выбирается по известной длительности видео
+    function applyAniskip(duration) {
+        var raw = state.raw;
+
+        if (!raw || raw.applied || !raw.aniskipRaw) return;
+
+        var candidates = parseAniSkip(raw.aniskipRaw, duration);
+
+        raw.applied = true;
+
+        if (!candidates.length) return;
+
+        state.segments = mergeCandidates(raw.lists.concat([candidates]));
+
+        log('aniskip applied', 'duration:', Math.round(duration), 'segments:', state.segments.length);
+
+        if (state.segments.length) drawBands();
     }
 
     // ===== метаданные эпизода =====
@@ -1125,6 +1297,7 @@
         state.segments = [];
         state.active = null;
         state.skip = null;
+        state.raw = null;
         state.token++;
 
         var token = state.token;
@@ -1146,12 +1319,13 @@
             return;
         }
 
-        load(meta).then(function (segments) {
+        load(meta).then(function (result) {
             if (token !== state.token) return;
 
-            state.segments = segments;
+            state.segments = result.segments;
+            state.raw = { token: token, lists: result.lists, aniskipRaw: result.aniskipRaw, applied: false };
 
-            if (segments.length) drawBands();
+            if (state.segments.length) drawBands();
         });
     }
 
@@ -1160,6 +1334,17 @@
             if (ui.mode) hideButton();
 
             return;
+        }
+
+        // Второй проход AniSkip: когда известна длительность видео, выбираем вариант релиза
+        if (state.raw && !state.raw.applied && state.raw.aniskipRaw && state.raw.token === state.token) {
+            var rawVideo = video();
+
+            if (rawVideo && isNumber(rawVideo.duration) && rawVideo.duration > 0) {
+                applyAniskip(rawVideo.duration);
+
+                if (!state.segments.length) return;
+            }
         }
 
         if (!state.segments.length) return;
@@ -1206,6 +1391,7 @@
         state.segments = [];
         state.active = null;
         state.skip = null;
+        state.raw = null;
         state.token++;
 
         hideButton();

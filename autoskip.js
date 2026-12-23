@@ -7,7 +7,7 @@
 (function () {
     'use strict';
 
-    var VERSION = '1.5.0';
+    var VERSION = '1.5.1';
 
     var LIMITS = {
         overlap: 0.5,             // доля короткого сегмента, чтобы считать источники согласными
@@ -627,16 +627,24 @@
 
     log('loaded v' + VERSION);
 
+    // Storage may return booleans or their string/number forms depending on the Lampa build.
+    function isOn(value) {
+        if (value === undefined || value === null || value === '') return false;
+        return !(value === false || value === 'false' || value === 0 || value === '0' || value === 'no');
+    }
+
     function isEnabled() {
-        return window.Lampa.Storage.field('autoskip_enabled') !== false;
+        var value = window.Lampa.Storage.field('autoskip_enabled');
+        return value === undefined || value === null || value === '' ? true : isOn(value);
     }
 
     function isAuto() {
-        return window.Lampa.Storage.field('autoskip_auto') === true;
+        return isOn(window.Lampa.Storage.field('autoskip_auto'));
     }
 
     function isTypeEnabled(type) {
-        return window.Lampa.Storage.field('autoskip_type_' + type) !== false;
+        var value = window.Lampa.Storage.field('autoskip_type_' + type);
+        return value === undefined || value === null || value === '' ? true : isOn(value);
     }
 
     // Встроенный пропуск Lampa выключаем, пока плагин включён.
@@ -1010,6 +1018,14 @@
         catch (e) { return ''; }
     }
 
+    function panelVisible() {
+        try {
+            return typeof window.Lampa.PlayerPanel.visibleStatus === 'function' &&
+                window.Lampa.PlayerPanel.visibleStatus();
+        }
+        catch (e) { return false; }
+    }
+
     function injectCss() {
         if (document.getElementById('autoskip-css')) return;
 
@@ -1101,7 +1117,7 @@
         ui.el.classList.remove('autoskip-hide');
         setRing(1);
 
-        if (controllerName() === 'player') window.Lampa.Controller.toggle('autoskip');
+        if (controllerName() === 'player' && !panelVisible()) window.Lampa.Controller.toggle('autoskip');
 
         if (!opts.seconds) return;
 
@@ -1270,6 +1286,8 @@
         });
 
         state.segments.forEach(function (seg) {
+            if (seg.done || !isTypeEnabled(seg.type)) return;
+
             var start = Math.max(0, seg.start || 0);
             var end = seg.end == null ? duration : Math.min(duration, seg.end);
 
@@ -1288,7 +1306,11 @@
     function bandsMissing() {
         var layer = document.querySelector('.player-panel__timeline-segments');
 
-        return Boolean(layer) && !layer.querySelector('.autoskip-band');
+        if (!layer || layer.querySelector('.autoskip-band')) return false;
+
+        return state.segments.some(function (seg) {
+            return !seg.done && isTypeEnabled(seg.type);
+        });
     }
 
     // ===== события плеера =====
@@ -1367,8 +1389,9 @@
             return;
         }
 
-        // Пока кнопка на экране, фокус должен вернуться на неё после закрытия панели
-        if (ui.mode && controllerName() === 'player') window.Lampa.Controller.toggle('autoskip');
+        // Пока кнопка на экране, фокус должен вернуться на неё после закрытия панели;
+        // открытую панель не трогаем, иначе фокус будет прыгать на кнопку каждый timeupdate
+        if (ui.mode && controllerName() === 'player' && !panelVisible()) window.Lampa.Controller.toggle('autoskip');
 
         // Кольцо вокруг OK убывает по мере приближения к концу сегмента
         if (ui.mode === 'skip' && !ui.timer) {

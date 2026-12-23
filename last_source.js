@@ -11,6 +11,7 @@
     if (window.__last_source_loaded) return;
     window.__last_source_loaded = true;
 
+    var VERSION = '1.0.1';
     var ONLINE_COMPONENT = 'lampac';
     var SETTINGS_COMPONENT = 'last_source';
 
@@ -264,18 +265,23 @@
                 settingEnabled(Lampa, 'last_source_enabled') &&
                 settingEnabled(Lampa, 'last_source_direct')) {
                 var route = null;
+                var log = win && win.console;
 
                 try {
                     route = buildRoute(object.card, Lampa, win);
                 } catch (e) {
-                    var log = win && win.console;
-
                     if (log && typeof log.warn === 'function') log.warn('[last_source]', e);
                 }
 
                 if (route && route.params) {
                     originalPush.call(this, object);
-                    return originalPush.call(this, route.params);
+
+                    try {
+                        return originalPush.call(this, route.params);
+                    } catch (e) {
+                        if (log && typeof log.warn === 'function') log.warn('[last_source]', e);
+                        return;
+                    }
                 }
             }
 
@@ -306,12 +312,15 @@
 
         install(Lampa, window);
         registerSettings(Lampa);
-        console.log('[last_source] ready');
+        console.log('[last_source] ready v' + VERSION);
     }
+
+    var readyTries = 0;
 
     function ready() {
         if (typeof window.Lampa === 'undefined') {
-            setTimeout(ready, 250);
+            // ~60 s max: do not keep polling forever when the script is loaded outside Lampa.
+            if (++readyTries <= 240) setTimeout(ready, 250);
             return;
         }
 
